@@ -24,6 +24,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Add flexible Excel header support
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = 'src/WordstatCollector/CollectionService.cs'
+          $source = Get-Content -Path $path -Raw -Encoding UTF8
+
+          $oldQueryBlock = @'
+          if (!headers.TryGetValue("Запрос", out var queryColumn))
+          {
+              throw new InvalidOperationException("В Excel не найдена обязательная колонка «Запрос».");
+          }
+          '@
+          $newQueryBlock = @'
+          var queryColumn = FindHeader(headers, "Запрос", "Поисковый запрос", "Ключевой запрос", "Keyword");
+          if (!queryColumn.HasValue)
+          {
+              throw new InvalidOperationException("В Excel не найдена колонка с поисковыми запросами. Поддерживаются названия: «Запрос» и «Поисковый запрос».");
+          }
+          '@
+
+          if (-not $source.Contains($oldQueryBlock)) {
+              throw 'Не найден исходный блок проверки колонки запросов.'
+          }
+
+          $source = $source.Replace($oldQueryBlock, $newQueryBlock)
+          $source = $source.Replace('                queryColumn,', '                queryColumn.Value,')
+          $source = $source.Replace('FindHeader(headers, "Кластер", "Группа")', 'FindHeader(headers, "Кластер", "Кластер / будущая страница", "Группа")')
+          $source = $source.Replace('FindHeader(headers, "URL", "Страница", "Целевая страница")', 'FindHeader(headers, "URL", "Целевой URL", "Страница", "Целевая страница")')
+          $source = $source.Replace('if (headers.ContainsKey("Запрос"))', 'if (FindHeader(headers, "Запрос", "Поисковый запрос", "Ключевой запрос", "Keyword").HasValue)')
+
+          Set-Content -Path $path -Value $source -Encoding UTF8
+
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
