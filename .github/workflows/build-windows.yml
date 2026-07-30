@@ -31,13 +31,8 @@ jobs:
           $path = 'src/WordstatCollector/CollectionService.cs'
           $source = Get-Content -Path $path -Raw -Encoding UTF8
 
-          $oldQueryBlock = @'
-          if (!headers.TryGetValue("Запрос", out var queryColumn))
-          {
-              throw new InvalidOperationException("В Excel не найдена обязательная колонка «Запрос».");
-          }
-          '@
-          $newQueryBlock = @'
+          $pattern = 'if\s*\(!headers\.TryGetValue\("Запрос",\s*out var queryColumn\)\)\s*\{\s*throw new InvalidOperationException\("В Excel не найдена обязательная колонка «Запрос»\."\);\s*\}'
+          $replacement = @'
           var queryColumn = FindHeader(headers, "Запрос", "Поисковый запрос", "Ключевой запрос", "Keyword");
           if (!queryColumn.HasValue)
           {
@@ -45,11 +40,17 @@ jobs:
           }
           '@
 
-          if (-not $source.Contains($oldQueryBlock)) {
-              throw 'Не найден исходный блок проверки колонки запросов.'
+          $patched = [regex]::Replace(
+              $source,
+              $pattern,
+              $replacement,
+              [System.Text.RegularExpressions.RegexOptions]::Singleline)
+
+          if ($patched -eq $source) {
+              throw 'Не удалось обновить проверку колонки поисковых запросов.'
           }
 
-          $source = $source.Replace($oldQueryBlock, $newQueryBlock)
+          $source = $patched
           $source = $source.Replace('                queryColumn,', '                queryColumn.Value,')
           $source = $source.Replace('FindHeader(headers, "Кластер", "Группа")', 'FindHeader(headers, "Кластер", "Кластер / будущая страница", "Группа")')
           $source = $source.Replace('FindHeader(headers, "URL", "Страница", "Целевая страница")', 'FindHeader(headers, "URL", "Целевой URL", "Страница", "Целевая страница")')
