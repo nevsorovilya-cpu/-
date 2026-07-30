@@ -1,0 +1,1 @@
+Trigger build validation for flexible Excel header support.
