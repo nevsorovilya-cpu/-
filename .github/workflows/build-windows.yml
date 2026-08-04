@@ -24,44 +24,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Add flexible Excel header support
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = 'src/WordstatCollector/CollectionService.cs'
-          $source = Get-Content -Path $path -Raw -Encoding UTF8
-
-          $queryAliases = '"Запрос", "Поисковый запрос", "Ключевой запрос", "Ключевая фраза", "Фраза", "Keyword", "Search query"'
-          $pattern = 'if\s*\(!headers\.TryGetValue\("Запрос",\s*out var queryColumn\)\)\s*\{\s*throw new InvalidOperationException\("В Excel не найдена обязательная колонка «Запрос»\."\);\s*\}'
-          $replacement = @"
-          var queryColumn = FindHeader(headers, $queryAliases);
-          if (!queryColumn.HasValue)
-          {
-              throw new InvalidOperationException("В Excel не найдена колонка с поисковыми запросами. Поддерживаются названия: «Запрос», «Поисковый запрос», «Ключевая фраза» и другие стандартные варианты.");
-          }
-          "@
-
-          $patched = [regex]::Replace(
-              $source,
-              $pattern,
-              $replacement,
-              [System.Text.RegularExpressions.RegexOptions]::Singleline)
-
-          if ($patched -eq $source) {
-              throw 'Не удалось обновить проверку колонки поисковых запросов.'
-          }
-
-          $source = $patched
-          $source = $source.Replace('                queryColumn,', '                queryColumn.Value,')
-          $source = $source.Replace('FindHeader(headers, "География", "Гео", "Регион")', 'FindHeader(headers, "География", "Гео", "GEO", "Регион", "Регион проверки", "Город")')
-          $source = $source.Replace('FindHeader(headers, "Приоритет", "Priority")', 'FindHeader(headers, "Приоритет", "Priority", "Важность")')
-          $source = $source.Replace('FindHeader(headers, "Кластер", "Группа")', 'FindHeader(headers, "Кластер", "Кластер / будущая страница", "Группа", "Категория", "Раздел")')
-          $source = $source.Replace('FindHeader(headers, "URL", "Страница", "Целевая страница")', 'FindHeader(headers, "URL", "Целевой URL", "Страница", "Целевая страница", "Адрес страницы")')
-          $source = $source.Replace('if (headers.ContainsKey("Запрос"))', "if (FindHeader(headers, $queryAliases).HasValue)")
-          $source = $source.Replace('        var normalized = priority.Trim().ToUpperInvariant();', "        if (string.IsNullOrWhiteSpace(priority))`r`n        {`r`n            return true;`r`n        }`r`n`r`n        var normalized = priority.Trim().ToUpperInvariant();")
-
-          Set-Content -Path $path -Value $source -Encoding UTF8
-
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
