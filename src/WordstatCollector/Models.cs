@@ -40,7 +40,11 @@ internal sealed record QueryRow(
     string Geography,
     string Priority,
     string Cluster,
-    string Url);
+    string Url,
+    string Role,
+    string Status,
+    string Intent,
+    string PageType);
 
 internal sealed record FrequencyResult(
     int SourceRow,
@@ -51,6 +55,9 @@ internal sealed record FrequencyResult(
     long Count,
     string Cluster,
     string Url,
+    string Role,
+    string Priority,
+    string Status,
     DateTime CollectedAt);
 
 internal sealed record ExpansionResult(
@@ -82,6 +89,7 @@ internal sealed record CollectionOptions(
     string FolderId,
     string ApiKey,
     bool CollectBroad,
+    bool CollectPhrase,
     bool CollectExact,
     bool CollectPopular,
     bool CollectAssociations,
@@ -90,7 +98,8 @@ internal sealed record CollectionOptions(
     int RowLimit,
     int ExpansionLimit,
     TimeSpan RequestDelay,
-    IReadOnlyList<string> SelectedGeoNames);
+    IReadOnlyList<string> SelectedGeoNames,
+    IReadOnlyList<string> CustomGeoNames);
 
 internal sealed class ProgressInfo
 {

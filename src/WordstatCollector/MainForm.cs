@@ -12,8 +12,10 @@ internal sealed class MainForm : Form
     private readonly TextBox _apiKeyText = new();
     private readonly TextBox _fileText = new();
     private readonly CheckedListBox _geoList = new();
+    private readonly TextBox _customGeoText = new();
     private readonly CheckBox _useGeoColumnCheck = new();
     private readonly CheckBox _broadCheck = new();
+    private readonly CheckBox _phraseCheck = new();
     private readonly CheckBox _exactCheck = new();
     private readonly CheckBox _popularCheck = new();
     private readonly CheckBox _associationsCheck = new();
@@ -40,14 +42,15 @@ internal sealed class MainForm : Form
         _apiClient = new WordstatApiClient(_cache);
         _collectionService = new CollectionService(_apiClient);
 
-        Text = "Wordstat Semantic Collector";
+        Text = "Wordstat Semantic Collector 2.0";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(1040, 760);
-        Size = new Size(1180, 860);
+        MinimumSize = new Size(1080, 780);
+        Size = new Size(1240, 900);
         Font = new Font("Segoe UI", 10F);
         BackColor = Color.FromArgb(245, 245, 242);
 
         BuildInterface();
+        LoadLocalSettings();
         FormClosing += (_, _) => _collectionCancellation?.Cancel();
     }
 
@@ -70,7 +73,7 @@ internal sealed class MainForm : Form
 
         var title = new Label
         {
-            Text = "Сбор семантического ядра через Wordstat API",
+            Text = "Сбор и подготовка семантического ядра через Wordstat API",
             AutoSize = true,
             Font = new Font("Segoe UI Semibold", 18F),
             ForeColor = Color.FromArgb(23, 62, 53),
@@ -137,7 +140,7 @@ internal sealed class MainForm : Form
 
         var footer = new Label
         {
-            Text = $"Кеш ответов: {_cache.Count}. API-ключ не сохраняется.",
+            Text = "Результат: Broad + Phrase + Exact, подписанные GEO-колонки и лист «SEO страницы». Исходный Excel не изменяется.",
             AutoSize = true,
             ForeColor = Color.DimGray,
             Margin = new Padding(0, 12, 0, 0)
@@ -148,7 +151,7 @@ internal sealed class MainForm : Form
 
     private GroupBox BuildConnectionGroup()
     {
-        var group = CreateGroup("1. Подключение Yandex Cloud", 530, 190);
+        var group = CreateGroup("1. Подключение Yandex Cloud", 555, 190);
         var layout = CreateTwoColumnLayout();
         group.Controls.Add(layout);
 
@@ -176,11 +179,11 @@ internal sealed class MainForm : Form
 
     private GroupBox BuildFileGroup()
     {
-        var group = CreateGroup("2. Исходный Excel", 530, 135);
+        var group = CreateGroup("2. Исходный Excel", 555, 135);
         var layout = CreateTwoColumnLayout();
         group.Controls.Add(layout);
 
-        ConfigureTextBox(_fileText, "Выберите .xlsx с колонкой «Запрос»");
+        ConfigureTextBox(_fileText, "Выберите .xlsx с колонкой поисковых запросов");
         _fileText.ReadOnly = true;
         AddRow(layout, 0, "Файл", _fileText);
 
@@ -198,9 +201,11 @@ internal sealed class MainForm : Form
 
     private GroupBox BuildGeoGroup()
     {
-        var group = CreateGroup("3. География", 530, 235);
-        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+        var group = CreateGroup("3. География", 555, 315);
+        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         group.Controls.Add(panel);
 
@@ -212,31 +217,45 @@ internal sealed class MainForm : Form
         }
         panel.Controls.Add(_geoList, 0, 0);
 
-        _useGeoColumn.Text = "Брать GEO из колонки «География», если она заполнена";
-        _useGeoColumn.Checked = true;
-        _useGeoColumn.AutoSize = true;
-        _useGeoColumn.Padding = new Padding(4, 8, 0, 0);
-        panel.Controls.Add(_useGeoColumn, 0, 1);
+        var customLabel = new Label
+        {
+            Text = "Дополнительные GEO через запятую:",
+            AutoSize = true,
+            Padding = new Padding(4, 8, 0, 3)
+        };
+        panel.Controls.Add(customLabel, 0, 1);
+
+        ConfigureTextBox(_customGeoText, "Например: Москва, Санкт-Петербург, Краснодар");
+        _customGeoText.Dock = DockStyle.Top;
+        panel.Controls.Add(_customGeoText, 0, 2);
+
+        _useGeoColumnCheck.Text = "Брать GEO из колонки «География», если она заполнена";
+        _useGeoColumnCheck.Checked = true;
+        _useGeoColumnCheck.AutoSize = true;
+        _useGeoColumnCheck.Padding = new Padding(4, 8, 0, 0);
+        panel.Controls.Add(_useGeoColumnCheck, 0, 3);
         return group;
     }
 
     private GroupBox BuildOptionsGroup()
     {
-        var group = CreateGroup("4. Настройки сбора", 530, 340);
+        var group = CreateGroup("4. Настройки сбора", 555, 380);
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 7,
+            RowCount = 8,
             Padding = new Padding(8)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
         group.Controls.Add(layout);
 
-        _broadCheck.Text = "Broad частотность";
+        _broadCheck.Text = "Broad — общий спрос";
         _broadCheck.Checked = true;
-        _exactCheck.Text = "Exact частотность";
+        _phraseCheck.Text = "Phrase — запрос в кавычках";
+        _phraseCheck.Checked = true;
+        _exactCheck.Text = "Exact — форма и порядок слов";
         _exactCheck.Checked = true;
         _popularCheck.Text = "Популярные запросы";
         _popularCheck.Checked = true;
@@ -244,35 +263,36 @@ internal sealed class MainForm : Form
         _associationsCheck.Checked = true;
 
         layout.Controls.Add(_broadCheck, 0, 0);
-        layout.Controls.Add(_exactCheck, 1, 0);
-        layout.Controls.Add(_popularCheck, 0, 1);
-        layout.Controls.Add(_associationsCheck, 1, 1);
+        layout.Controls.Add(_phraseCheck, 1, 0);
+        layout.Controls.Add(_exactCheck, 0, 1);
+        layout.Controls.Add(_popularCheck, 1, 1);
+        layout.Controls.Add(_associationsCheck, 0, 2);
 
         _priorityCombo.DropDownStyle = ComboBoxStyle.DropDownList;
         _priorityCombo.Items.AddRange(["P1", "P1 + P2", "Все"]);
         _priorityCombo.SelectedIndex = 0;
-        AddRow(layout, 2, "Приоритет", _priorityCombo);
+        AddRow(layout, 3, "Приоритет", _priorityCombo);
 
         ConfigureNumeric(_rowLimitNumeric, 0, 100000, 5);
-        AddRow(layout, 3, "Лимит строк (0 = все)", _rowLimitNumeric);
+        AddRow(layout, 4, "Лимит строк (0 = все)", _rowLimitNumeric);
 
         ConfigureNumeric(_expansionLimitNumeric, 1, 2000, 50);
-        AddRow(layout, 4, "Фраз в расширении", _expansionLimitNumeric);
+        AddRow(layout, 5, "Фраз в расширении", _expansionLimitNumeric);
 
         ConfigureNumeric(_delayNumeric, 0, 3600, 40);
         _delayNumeric.DecimalPlaces = 1;
         _delayNumeric.Increment = 1;
-        AddRow(layout, 5, "Интервал API, сек", _delayNumeric);
+        AddRow(layout, 6, "Интервал API, сек", _delayNumeric);
 
         var hint = new Label
         {
-            Text = "Первый запуск: оставьте лимит 5 строк. После проверки результата поставьте 0.",
+            Text = "Первый запуск: лимит 5 строк. После проверки поставьте 0. На листе «SEO страницы» будет одна строка на один URL/кластер.",
             AutoSize = true,
-            MaximumSize = new Size(480, 0),
+            MaximumSize = new Size(500, 0),
             ForeColor = Color.DimGray,
             Padding = new Padding(0, 8, 0, 0)
         };
-        layout.Controls.Add(hint, 0, 6);
+        layout.Controls.Add(hint, 0, 7);
         layout.SetColumnSpan(hint, 2);
         return group;
     }
@@ -303,6 +323,31 @@ internal sealed class MainForm : Form
         return panel;
     }
 
+    private void LoadLocalSettings()
+    {
+        var settings = AppSettings.Load();
+        if (!string.IsNullOrWhiteSpace(settings.FolderId))
+        {
+            _folderIdText.Text = settings.FolderId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+        {
+            _apiKeyText.Text = settings.ApiKey;
+        }
+
+        var excelPath = settings.ResolveExcelPath();
+        if (File.Exists(excelPath))
+        {
+            _fileText.Text = excelPath;
+        }
+
+        if (!string.IsNullOrWhiteSpace(settings.FolderId) || !string.IsNullOrWhiteSpace(settings.ApiKey) || File.Exists(excelPath))
+        {
+            AppendLog("Локальные настройки загружены из settings.json.");
+        }
+    }
+
     private async void TestConnectionAsync(object? sender, EventArgs e)
     {
         if (!ValidateConnectionFields())
@@ -319,12 +364,17 @@ internal sealed class MainForm : Form
                 CancellationToken.None);
 
             AppendLog("API подключён. Дерево регионов получено.");
-            foreach (var geo in new[] { "Россия", "Краснодарский край", "Тимашевск", "Ростов-на-Дону" })
+            foreach (var geo in GetAllRequestedGeos())
             {
+                if (geo.Equals("Все регионы", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 var region = WordstatApiClient.FindRegion(roots, geo);
                 AppendLog(region is null
-                    ? $"GEO не найден: {geo}"
-                    : $"GEO найден: {geo} → {region.Id} ({region.Label})");
+                    ? $"GEO не найдено: {geo}"
+                    : $"GEO найдено: {geo} → {region.Id} ({region.Label})");
             }
 
             _statusLabel.Text = "Подключение работает";
@@ -372,6 +422,7 @@ internal sealed class MainForm : Form
         var inputPath = _fileText.Text.Trim();
         var outputPath = BuildOutputPath(inputPath);
         var selectedGeos = _geoList.CheckedItems.Cast<string>().ToList();
+        var customGeos = ParseCustomGeos().ToList();
 
         var options = new CollectionOptions(
             inputPath,
@@ -379,58 +430,56 @@ internal sealed class MainForm : Form
             _folderIdText.Text.Trim(),
             _apiKeyText.Text.Trim(),
             _broadCheck.Checked,
+            _phraseCheck.Checked,
             _exactCheck.Checked,
             _popularCheck.Checked,
             _associationsCheck.Checked,
-            _useGeoColumn.Checked,
+            _useGeoColumnCheck.Checked,
             _priorityCombo.SelectedItem?.ToString() ?? "Все",
             decimal.ToInt32(_rowLimitNumeric.Value),
             decimal.ToInt32(_expansionLimitNumeric.Value),
             TimeSpan.FromSeconds(decimal.ToDouble(_delayNumeric.Value)),
-            selectedGeos);
+            selectedGeos,
+            customGeos);
 
         _collectionCancellation = new CancellationTokenSource();
+        SetCollectionRunning(true);
         _progressBar.Value = 0;
         _progressBar.Maximum = 100;
         _lastOutputPath = null;
         _openResultButton.Enabled = false;
-        SetBusy(true, "Сбор запущен...");
-        _cancelButton.Enabled = true;
-        AppendLog("------------------------------------------------------------");
-        AppendLog("Начинаю сбор. Исходный файл не будет изменён.");
 
         var progress = new Progress<ProgressInfo>(info =>
         {
             if (info.TotalSteps > 0)
             {
-                var percent = (int)Math.Round(info.CompletedSteps * 100d / info.TotalSteps);
-                _progressBar.Value = Math.Clamp(percent, 0, 100);
-                _statusLabel.Text = $"Выполнено {info.CompletedSteps} из {info.TotalSteps} ({percent}%)";
+                _progressBar.Value = Math.Clamp((int)Math.Round(info.CompletedSteps * 100d / info.TotalSteps), 0, 100);
             }
-            if (!string.IsNullOrWhiteSpace(info.CurrentQuery))
-            {
-                _currentQueryLabel.Text = $"{info.CurrentQuery} — {info.Message}";
-            }
+
+            _statusLabel.Text = info.Message;
+            _currentQueryLabel.Text = info.CurrentQuery;
         });
 
         try
         {
-            var resultPath = await _collectionService.RunAsync(
+            AppendLog(new string('-', 68));
+            AppendLog("Начинаю сбор. Исходный файл не будет изменён.");
+            var result = await _collectionService.RunAsync(
                 options,
                 progress,
                 AppendLog,
                 _collectionCancellation.Token);
 
-            _lastOutputPath = resultPath;
-            _openResultButton.Enabled = true;
-            _progressBar.Value = 100;
+            _lastOutputPath = result;
+            _openResultButton.Enabled = File.Exists(result);
             _statusLabel.Text = "Сбор завершён";
             _statusLabel.ForeColor = Color.ForestGreen;
-            _currentQueryLabel.Text = resultPath;
+            _currentQueryLabel.Text = result;
+            _progressBar.Value = 100;
 
             MessageBox.Show(
-                $"Готовый Excel сохранён:\n\n{resultPath}",
-                "Сбор завершён",
+                "Сбор завершён. Создан новый Excel с частотностью и листом «SEO страницы».",
+                "Готово",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
         }
@@ -438,34 +487,37 @@ internal sealed class MainForm : Form
         {
             AppendLog("Сбор остановлен пользователем.");
             _statusLabel.Text = "Сбор остановлен";
-            _statusLabel.ForeColor = Color.DarkOrange;
+            _currentQueryLabel.Text = "Промежуточный файл мог быть сохранён";
         }
         catch (Exception ex)
         {
-            ShowError("Сбор не выполнен", ex);
+            ShowError("Ошибка сбора", ex);
         }
         finally
         {
+            SetCollectionRunning(false);
             _collectionCancellation.Dispose();
             _collectionCancellation = null;
-            _cancelButton.Enabled = false;
-            SetBusy(false, _statusLabel.Text);
         }
     }
+
+    private IEnumerable<string> GetAllRequestedGeos() =>
+        _geoList.CheckedItems.Cast<string>().Concat(ParseCustomGeos()).Distinct(StringComparer.OrdinalIgnoreCase);
+
+    private IEnumerable<string> ParseCustomGeos() =>
+        _customGeoText.Text.Split([',', ';', '/', '|', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     private bool ValidateConnectionFields()
     {
         if (string.IsNullOrWhiteSpace(_folderIdText.Text))
         {
-            MessageBox.Show("Вставьте Folder ID каталога.", "Не заполнено", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            _folderIdText.Focus();
+            MessageBox.Show("Укажите Folder ID.", "Не заполнено", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
 
         if (string.IsNullOrWhiteSpace(_apiKeyText.Text))
         {
-            MessageBox.Show("Вставьте полный API-ключ.", "Не заполнено", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            _apiKeyText.Focus();
+            MessageBox.Show("Укажите полный API-ключ.", "Не заполнено", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
 
@@ -479,49 +531,54 @@ internal sealed class MainForm : Form
             return false;
         }
 
-        if (string.IsNullOrWhiteSpace(_fileText.Text) || !File.Exists(_fileText.Text))
+        if (!File.Exists(_fileText.Text.Trim()))
         {
-            MessageBox.Show("Выберите существующий Excel-файл.", "Не выбран файл", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show("Выберите существующий Excel-файл.", "Файл не найден", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
 
-        if (!_broadCheck.Checked && !_exactCheck.Checked)
+        if (!_broadCheck.Checked && !_phraseCheck.Checked && !_exactCheck.Checked)
         {
-            MessageBox.Show("Выберите broad и/или exact частотность.", "Не выбран режим", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return false;
-        }
-
-        if (_geoList.CheckedItems.Count == 0 && !_useGeoColumn.Checked)
-        {
-            MessageBox.Show("Выберите хотя бы один GEO.", "Не выбрана география", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show("Выберите хотя бы Broad, Phrase или Exact.", "Не выбран режим", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
 
         return true;
     }
 
+    private void SetCollectionRunning(bool running)
+    {
+        _startButton.Enabled = !running;
+        _cancelButton.Enabled = running;
+        _testButton.Enabled = !running;
+        _browseButton.Enabled = !running;
+        _statusLabel.ForeColor = running ? Color.FromArgb(23, 62, 53) : _statusLabel.ForeColor;
+    }
+
     private void SetBusy(bool busy, string status)
     {
         _testButton.Enabled = !busy;
         _startButton.Enabled = !busy;
-        _browseButton.Enabled = !busy;
-        _clearCacheButton.Enabled = !busy;
         _statusLabel.Text = status;
-        if (!busy && _statusLabel.ForeColor != Color.ForestGreen && _statusLabel.ForeColor != Color.DarkOrange)
-        {
-            _statusLabel.ForeColor = Color.FromArgb(23, 62, 53);
-        }
+        UseWaitCursor = busy;
     }
 
     private void OpenLastResult(object? sender, EventArgs e)
     {
         if (string.IsNullOrWhiteSpace(_lastOutputPath) || !File.Exists(_lastOutputPath))
         {
-            MessageBox.Show("Итоговый файл пока не создан.", "Нет результата", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("Результат ещё не создан.", "Нет файла", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
-        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{_lastOutputPath}\"") { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo(_lastOutputPath) { UseShellExecute = true });
+    }
+
+    private static string BuildOutputPath(string inputPath)
+    {
+        var directory = Path.GetDirectoryName(inputPath) ?? Environment.CurrentDirectory;
+        var name = Path.GetFileNameWithoutExtension(inputPath);
+        return Path.Combine(directory, $"{name}_wordstat2_{DateTime.Now:yyyyMMdd_HHmmss}.xlsx");
     }
 
     private void AppendLog(string message)
@@ -533,27 +590,15 @@ internal sealed class MainForm : Form
         }
 
         _logText.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
-        _logText.SelectionStart = _logText.TextLength;
-        _logText.ScrollToCaret();
     }
 
-    private void ShowError(string title, Exception exception)
+    private void ShowError(string title, Exception ex)
     {
+        AppendLog($"{title}: {ex}");
         _statusLabel.Text = title;
         _statusLabel.ForeColor = Color.Firebrick;
-        AppendLog($"{title}: {exception}");
-        MessageBox.Show(
-            $"{exception.Message}\n\nПолная информация сохранена в журнале внутри программы.",
-            title,
-            MessageBoxButtons.OK,
-            MessageBoxIcon.Error);
-    }
-
-    private static string BuildOutputPath(string inputPath)
-    {
-        var directory = Path.GetDirectoryName(inputPath) ?? Environment.CurrentDirectory;
-        var name = Path.GetFileNameWithoutExtension(inputPath);
-        return Path.Combine(directory, $"{name}_wordstat_{DateTime.Now:yyyyMMdd_HHmmss}.xlsx");
+        _currentQueryLabel.Text = ex.Message;
+        MessageBox.Show(ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private static GroupBox CreateGroup(string title, int width, int height) => new()
@@ -561,9 +606,8 @@ internal sealed class MainForm : Form
         Text = title,
         Width = width,
         Height = height,
-        Padding = new Padding(12),
         Margin = new Padding(0, 0, 0, 12),
-        ForeColor = Color.FromArgb(23, 62, 53),
+        Padding = new Padding(10),
         BackColor = Color.White
     };
 
@@ -573,72 +617,60 @@ internal sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            AutoSize = true,
-            Padding = new Padding(4)
+            RowCount = 4,
+            Padding = new Padding(8)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         return layout;
     }
 
-    private static void AddRow(TableLayoutPanel layout, int row, string label, Control control)
+    private static void AddRow(TableLayoutPanel layout, int row, string labelText, Control control)
     {
-        while (layout.RowCount <= row)
+        while (layout.RowStyles.Count <= row)
         {
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowCount++;
         }
 
-        var labelControl = new Label
+        var label = new Label
         {
-            Text = label,
+            Text = labelText,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
-            ForeColor = Color.FromArgb(45, 45, 45),
-            Margin = new Padding(0, 8, 8, 8)
+            Margin = new Padding(0, 8, 8, 4)
         };
         control.Dock = DockStyle.Top;
         control.Margin = new Padding(0, 4, 0, 4);
-        layout.Controls.Add(labelControl, 0, row);
+        layout.Controls.Add(label, 0, row);
         layout.Controls.Add(control, 1, row);
     }
 
     private static void ConfigureTextBox(TextBox textBox, string placeholder)
     {
         textBox.PlaceholderText = placeholder;
-        textBox.Height = 31;
         textBox.BorderStyle = BorderStyle.FixedSingle;
+        textBox.Height = 30;
     }
 
-    private static void ConfigureNumeric(NumericUpDown numeric, decimal minimum, decimal maximum, decimal value)
+    private static void ConfigureNumeric(NumericUpDown numeric, decimal min, decimal max, decimal value)
     {
-        numeric.Minimum = minimum;
-        numeric.Maximum = maximum;
-        numeric.Value = value;
+        numeric.Minimum = min;
+        numeric.Maximum = max;
+        numeric.Value = Math.Clamp(value, min, max);
         numeric.ThousandsSeparator = true;
-        numeric.Height = 31;
     }
 
-    private static void ConfigureButton(Button button, string text, Color background)
+    private static void ConfigureButton(Button button, string text, Color color)
     {
         button.Text = text;
         button.AutoSize = true;
-        button.MinimumSize = new Size(135, 36);
+        button.Height = 36;
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderSize = 0;
-        button.BackColor = background;
+        button.BackColor = color;
         button.ForeColor = Color.White;
         button.Cursor = Cursors.Hand;
+        button.Padding = new Padding(12, 4, 12, 4);
         button.Margin = new Padding(0, 0, 8, 0);
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-        {
-            _collectionCancellation?.Dispose();
-            _apiClient.Dispose();
-        }
-        base.Dispose(disposing);
     }
 }

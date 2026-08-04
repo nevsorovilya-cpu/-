@@ -5,13 +5,10 @@ namespace WordstatCollector;
 
 internal sealed class CollectionService
 {
-    private static readonly string[] KnownGeoNames =
+    private static readonly string[] QueryHeaders =
     [
-        "Все регионы",
-        "Россия",
-        "Краснодарский край",
-        "Тимашевск",
-        "Ростов-на-Дону"
+        "Запрос", "Поисковый запрос", "Ключевой запрос", "Ключевая фраза",
+        "Фраза", "Keyword", "Search query"
     ];
 
     private readonly WordstatApiClient _apiClient;
@@ -36,29 +33,38 @@ internal sealed class CollectionService
 
         log("Получаю дерево регионов Wordstat...");
         var regionRoots = await _apiClient.GetRegionsTreeAsync(options.FolderId, options.ApiKey, cancellationToken);
-        var availableTargets = ResolveGeoTargets(regionRoots, log);
 
         using var workbook = new XLWorkbook(options.InputPath);
-        var sourceSheet = FindSourceWorksheet(workbook);
-        var headers = ReadHeaders(sourceSheet);
+        var source = FindSourceWorksheet(workbook);
+        var sourceSheet = source.Sheet;
+        var headers = source.Headers;
+        var headerRow = source.HeaderRow;
 
-        if (!headers.TryGetValue("Запрос", out var queryColumn))
-        {
-            throw new InvalidOperationException("В Excel не найдена обязательная колонка «Запрос».");
-        }
+        var queryColumn = FindHeader(headers, QueryHeaders)
+            ?? throw new InvalidOperationException(
+                "В Excel не найдена колонка с поисковыми запросами. Поддерживаются названия: «Запрос», «Поисковый запрос», «Ключевая фраза», «Фраза», Keyword.");
 
-        var geographyColumn = FindHeader(headers, "География", "Гео", "Регион");
+        var geographyColumn = FindHeader(headers, "География", "Гео", "GEO", "Регион", "Region");
         var priorityColumn = FindHeader(headers, "Приоритет", "Priority");
-        var clusterColumn = FindHeader(headers, "Кластер", "Группа");
-        var urlColumn = FindHeader(headers, "URL", "Страница", "Целевая страница");
+        var clusterColumn = FindHeader(headers, "Кластер", "Кластер / будущая страница", "Группа", "Cluster");
+        var urlColumn = FindHeader(headers, "URL", "Целевой URL", "Страница", "Целевая страница", "Target URL");
+        var roleColumn = FindHeader(headers, "Роль запроса", "Роль", "Keyword role");
+        var statusColumn = FindHeader(headers, "Статус страницы", "Статус", "Действие", "Action");
+        var intentColumn = FindHeader(headers, "Интент", "Intent");
+        var pageTypeColumn = FindHeader(headers, "Тип страницы", "Page type");
 
         var rows = ReadQueryRows(
                 sourceSheet,
+                headerRow,
                 queryColumn,
                 geographyColumn,
                 priorityColumn,
                 clusterColumn,
-                urlColumn)
+                urlColumn,
+                roleColumn,
+                statusColumn,
+                intentColumn,
+                pageTypeColumn)
             .Where(row => MatchesPriority(row.Priority, options.PriorityFilter))
             .ToList();
 
@@ -72,7 +78,12 @@ internal sealed class CollectionService
             throw new InvalidOperationException("После применения фильтров не осталось запросов для обработки.");
         }
 
+        var requestedGeoNames = BuildRequestedGeoNames(rows, options);
+        var availableTargets = ResolveGeoTargets(regionRoots, requestedGeoNames, log);
+
         var defaultTargets = options.SelectedGeoNames
+            .Concat(options.CustomGeoNames)
+            .Select(NormalizeDisplayGeo)
             .Where(name => availableTargets.ContainsKey(name))
             .Select(name => availableTargets[name])
             .DistinctBy(target => target.CachePart)
@@ -87,24 +98,68 @@ internal sealed class CollectionService
             .Select(row => new RowPlan(row, ResolveTargetsForRow(row, options.UseGeoColumn, defaultTargets, availableTargets)))
             .ToList();
 
-        var modeCount = (options.CollectBroad ? 1 : 0) + (options.CollectExact ? 1 : 0);
-        if (modeCount == 0)
+        var modes = BuildModes(options);
+        if (modes.Count == 0)
         {
-            throw new InvalidOperationException("Выберите broad и/или exact частотность.");
+            throw new InvalidOperationException("Выберите хотя бы один режим: Broad, Phrase или Exact.");
         }
 
-        var totalSteps = rowPlans.Sum(plan => plan.Targets.Count * modeCount);
-        var completedSteps = 0;
         var frequencyResults = new List<FrequencyResult>();
         var expansionResults = new List<ExpansionResult>();
         var errors = new List<CollectionError>();
-
-        var genericBroadColumn = EnsureHeader(sourceSheet, headers, "Wordstat broad");
-        var genericExactColumn = EnsureHeader(sourceSheet, headers, "Wordstat exact");
+        var totalSteps = rowPlans.Sum(plan => plan.Targets.Count * modes.Count);
+        var completedSteps = 0;
         var outputInitialized = false;
         var processedRows = 0;
 
-        log($"Запросов: {rows.Count}. API-шагов: {totalSteps}. Интервал: {options.RequestDelay.TotalSeconds:0.#} сек.");
+        var genericColumns = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var mode in modes)
+        {
+            genericColumns[mode.Name] = EnsureHeader(sourceSheet, headerRow, headers, $"Wordstat {mode.Name.ToLowerInvariant()}");
+        }
+
+        var phraseQueryColumn = options.CollectPhrase
+            ? EnsureHeader(sourceSheet, headerRow, headers, "Запрос Wordstat phrase")
+            : (int?)null;
+        var exactQueryColumn = options.CollectExact
+            ? EnsureHeader(sourceSheet, headerRow, headers, "Запрос Wordstat exact")
+            : (int?)null;
+        var legacyExactQueryColumn = FindHeader(headers, "Запрос для точной проверки");
+
+        foreach (var row in rows)
+        {
+            if (phraseQueryColumn.HasValue)
+            {
+                sourceSheet.Cell(row.RowNumber, phraseQueryColumn.Value).Value = WordstatApiClient.BuildPhrasePhrase(row.Query);
+            }
+
+            if (exactQueryColumn.HasValue)
+            {
+                var exactPhrase = WordstatApiClient.BuildExactPhrase(row.Query);
+                sourceSheet.Cell(row.RowNumber, exactQueryColumn.Value).Value = exactPhrase;
+                if (legacyExactQueryColumn.HasValue)
+                {
+                    sourceSheet.Cell(row.RowNumber, legacyExactQueryColumn.Value).Value = exactPhrase;
+                }
+            }
+        }
+
+        var allTargets = rowPlans
+            .SelectMany(plan => plan.Targets)
+            .DistinctBy(target => target.CachePart)
+            .ToList();
+
+        foreach (var target in allTargets)
+        {
+            foreach (var mode in modes)
+            {
+                EnsureHeader(sourceSheet, headerRow, headers, $"Wordstat {mode.Name.ToLowerInvariant()} — {target.Name}");
+            }
+        }
+
+        StyleSourceSheet(sourceSheet, headerRow, headers.Values.Max());
+
+        log($"Лист: «{sourceSheet.Name}», строк запросов: {rows.Count}, API-шагов: {totalSteps}, режимов: {string.Join(", ", modes.Select(mode => mode.Name))}.");
 
         foreach (var plan in rowPlans)
         {
@@ -114,55 +169,36 @@ internal sealed class CollectionService
             foreach (var target in plan.Targets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var regionIds = string.IsNullOrWhiteSpace(target.RegionId) ? Array.Empty<string>() : new[] { target.RegionId };
+                var regionIds = string.IsNullOrWhiteSpace(target.RegionId)
+                    ? Array.Empty<string>()
+                    : new[] { target.RegionId };
 
-                if (options.CollectBroad)
+                foreach (var mode in modes)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var apiPhrase = mode.Builder(plan.Row.Query);
+
                     await CollectOneAsync(
                         plan.Row,
                         target,
-                        "Broad",
-                        plan.Row.Query,
+                        mode.Name,
+                        apiPhrase,
                         regionIds,
                         options,
                         frequencyResults,
                         expansionResults,
                         errors,
                         sourceSheet,
+                        headerRow,
                         headers,
-                        genericBroadColumn,
+                        genericColumns[mode.Name],
                         firstTarget,
                         progress,
                         log,
                         cancellationToken);
 
                     completedSteps++;
-                    ReportProgress(progress, completedSteps, totalSteps, plan.Row.Query, $"Broad — {target.Name}");
-                }
-
-                if (options.CollectExact)
-                {
-                    var exactPhrase = WordstatApiClient.BuildExactPhrase(plan.Row.Query);
-                    await CollectOneAsync(
-                        plan.Row,
-                        target,
-                        "Exact",
-                        exactPhrase,
-                        regionIds,
-                        options,
-                        frequencyResults,
-                        expansionResults,
-                        errors,
-                        sourceSheet,
-                        headers,
-                        genericExactColumn,
-                        firstTarget,
-                        progress,
-                        log,
-                        cancellationToken);
-
-                    completedSteps++;
-                    ReportProgress(progress, completedSteps, totalSteps, plan.Row.Query, $"Exact — {target.Name}");
+                    ReportProgress(progress, completedSteps, totalSteps, plan.Row.Query, $"{mode.Name} — {target.Name}");
                 }
             }
 
@@ -174,7 +210,8 @@ internal sealed class CollectionService
             }
         }
 
-        WriteResultSheets(workbook, frequencyResults, expansionResults, errors);
+        WriteResultSheets(workbook, rows, frequencyResults, expansionResults, errors);
+        StyleSourceSheet(sourceSheet, headerRow, headers.Values.Max());
         SaveCheckpoint(workbook, options.OutputPath, ref outputInitialized);
         log($"Готово. Итоговый файл: {options.OutputPath}");
         return options.OutputPath;
@@ -191,6 +228,7 @@ internal sealed class CollectionService
         ICollection<ExpansionResult> expansionResults,
         ICollection<CollectionError> errors,
         IXLWorksheet sourceSheet,
+        int headerRow,
         IDictionary<string, int> headers,
         int genericColumn,
         GeoTarget? firstTarget,
@@ -223,11 +261,14 @@ internal sealed class CollectionService
                 response.TotalCountValue,
                 row.Cluster,
                 row.Url,
+                row.Role,
+                row.Priority,
+                row.Status,
                 DateTime.Now);
             frequencyResults.Add(result);
 
             var geoColumnName = $"Wordstat {mode.ToLowerInvariant()} — {target.Name}";
-            var geoColumn = EnsureHeader(sourceSheet, headers, geoColumnName);
+            var geoColumn = EnsureHeader(sourceSheet, headerRow, headers, geoColumnName);
             sourceSheet.Cell(row.RowNumber, geoColumn).Value = result.Count;
 
             if (firstTarget is not null && target.CachePart == firstTarget.CachePart)
@@ -269,40 +310,61 @@ internal sealed class CollectionService
         }
     }
 
-    private static IXLWorksheet FindSourceWorksheet(XLWorkbook workbook)
+    private static List<ModeDefinition> BuildModes(CollectionOptions options)
     {
-        foreach (var preferredName in new[] { "Семантическое ядро", "Semantic core", "Ядро" })
+        var modes = new List<ModeDefinition>();
+        if (options.CollectBroad)
         {
-            var preferred = workbook.Worksheets.FirstOrDefault(sheet =>
-                sheet.Name.Equals(preferredName, StringComparison.OrdinalIgnoreCase));
-            if (preferred is not null)
-            {
-                return preferred;
-            }
+            modes.Add(new ModeDefinition("Broad", WordstatApiClient.BuildBroadPhrase));
         }
 
-        foreach (var sheet in workbook.Worksheets)
+        if (options.CollectPhrase)
         {
-            var headers = ReadHeaders(sheet);
-            if (headers.ContainsKey("Запрос"))
-            {
-                return sheet;
-            }
+            modes.Add(new ModeDefinition("Phrase", WordstatApiClient.BuildPhrasePhrase));
         }
 
-        return workbook.Worksheets.First();
+        if (options.CollectExact)
+        {
+            modes.Add(new ModeDefinition("Exact", WordstatApiClient.BuildExactPhrase));
+        }
+
+        return modes;
     }
 
-    private static Dictionary<string, int> ReadHeaders(IXLWorksheet worksheet)
+    private static SourceSheetInfo FindSourceWorksheet(XLWorkbook workbook)
+    {
+        var preferredNames = new[] { "Семантическое ядро", "Semantic core", "Ядро", "Keywords" };
+        var orderedSheets = workbook.Worksheets
+            .OrderBy(sheet => Array.FindIndex(preferredNames, name => sheet.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is var index && index >= 0 ? index : int.MaxValue)
+            .ToList();
+
+        foreach (var sheet in orderedSheets)
+        {
+            var lastRow = Math.Min(sheet.LastRowUsed()?.RowNumber() ?? 1, 20);
+            for (var row = 1; row <= lastRow; row++)
+            {
+                var headers = ReadHeaders(sheet, row);
+                if (FindHeader(headers, QueryHeaders).HasValue)
+                {
+                    return new SourceSheetInfo(sheet, row, headers);
+                }
+            }
+        }
+
+        throw new InvalidOperationException("Не найден лист с колонкой поисковых запросов в первых 20 строках.");
+    }
+
+    private static Dictionary<string, int> ReadHeaders(IXLWorksheet worksheet, int headerRow)
     {
         var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var lastColumn = worksheet.LastColumnUsed()?.ColumnNumber() ?? 1;
         for (var column = 1; column <= lastColumn; column++)
         {
-            var value = worksheet.Cell(1, column).GetString().Trim();
-            if (!string.IsNullOrWhiteSpace(value) && !result.ContainsKey(value))
+            var value = worksheet.Cell(headerRow, column).GetString();
+            var normalized = NormalizeHeader(value);
+            if (!string.IsNullOrWhiteSpace(normalized) && !result.ContainsKey(normalized))
             {
-                result[value] = column;
+                result[normalized] = column;
             }
         }
 
@@ -313,7 +375,7 @@ internal sealed class CollectionService
     {
         foreach (var candidate in candidates)
         {
-            if (headers.TryGetValue(candidate, out var column))
+            if (headers.TryGetValue(NormalizeHeader(candidate), out var column))
             {
                 return column;
             }
@@ -322,31 +384,42 @@ internal sealed class CollectionService
         return null;
     }
 
-    private static int EnsureHeader(IXLWorksheet sheet, IDictionary<string, int> headers, string header)
+    private static int EnsureHeader(
+        IXLWorksheet sheet,
+        int headerRow,
+        IDictionary<string, int> headers,
+        string header)
     {
-        if (headers.TryGetValue(header, out var existing))
+        var key = NormalizeHeader(header);
+        if (headers.TryGetValue(key, out var existing))
         {
             return existing;
         }
 
         var column = (sheet.LastColumnUsed()?.ColumnNumber() ?? 0) + 1;
-        sheet.Cell(1, column).Value = header;
-        StyleHeader(sheet.Cell(1, column));
-        headers[header] = column;
+        var cell = sheet.Cell(headerRow, column);
+        cell.Value = header;
+        StyleHeader(cell);
+        headers[key] = column;
         return column;
     }
 
     private static List<QueryRow> ReadQueryRows(
         IXLWorksheet sheet,
+        int headerRow,
         int queryColumn,
         int? geographyColumn,
         int? priorityColumn,
         int? clusterColumn,
-        int? urlColumn)
+        int? urlColumn,
+        int? roleColumn,
+        int? statusColumn,
+        int? intentColumn,
+        int? pageTypeColumn)
     {
         var result = new List<QueryRow>();
-        var lastRow = sheet.LastRowUsed()?.RowNumber() ?? 1;
-        for (var rowNumber = 2; rowNumber <= lastRow; rowNumber++)
+        var lastRow = sheet.LastRowUsed()?.RowNumber() ?? headerRow;
+        for (var rowNumber = headerRow + 1; rowNumber <= lastRow; rowNumber++)
         {
             var query = sheet.Cell(rowNumber, queryColumn).GetString().Trim();
             if (string.IsNullOrWhiteSpace(query))
@@ -360,7 +433,11 @@ internal sealed class CollectionService
                 GetCell(sheet, rowNumber, geographyColumn),
                 GetCell(sheet, rowNumber, priorityColumn),
                 GetCell(sheet, rowNumber, clusterColumn),
-                GetCell(sheet, rowNumber, urlColumn)));
+                GetCell(sheet, rowNumber, urlColumn),
+                GetCell(sheet, rowNumber, roleColumn),
+                GetCell(sheet, rowNumber, statusColumn),
+                GetCell(sheet, rowNumber, intentColumn),
+                GetCell(sheet, rowNumber, pageTypeColumn)));
         }
 
         return result;
@@ -385,8 +462,40 @@ internal sealed class CollectionService
         };
     }
 
+    private static IReadOnlyList<string> BuildRequestedGeoNames(
+        IReadOnlyCollection<QueryRow> rows,
+        CollectionOptions options)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Все регионы"
+        };
+
+        foreach (var name in options.SelectedGeoNames.Concat(options.CustomGeoNames))
+        {
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                names.Add(NormalizeDisplayGeo(name));
+            }
+        }
+
+        if (options.UseGeoColumn)
+        {
+            foreach (var row in rows)
+            {
+                foreach (var name in ParseGeoNames(row.Geography))
+                {
+                    names.Add(name);
+                }
+            }
+        }
+
+        return names.ToList();
+    }
+
     private static Dictionary<string, GeoTarget> ResolveGeoTargets(
         IReadOnlyList<RegionNode> roots,
+        IEnumerable<string> requestedNames,
         Action<string> log)
     {
         var result = new Dictionary<string, GeoTarget>(StringComparer.OrdinalIgnoreCase)
@@ -394,12 +503,18 @@ internal sealed class CollectionService
             ["Все регионы"] = new GeoTarget("Все регионы", null)
         };
 
-        foreach (var name in KnownGeoNames.Where(name => name != "Все регионы"))
+        foreach (var rawName in requestedNames)
         {
+            var name = NormalizeDisplayGeo(rawName);
+            if (string.IsNullOrWhiteSpace(name) || name.Equals("Все регионы", StringComparison.OrdinalIgnoreCase) || result.ContainsKey(name))
+            {
+                continue;
+            }
+
             var region = WordstatApiClient.FindRegion(roots, name);
             if (region is null)
             {
-                log($"ВНИМАНИЕ: регион «{name}» не найден в дереве Wordstat.");
+                log($"ВНИМАНИЕ: GEO «{name}» не найдено в дереве Wordstat.");
                 continue;
             }
 
@@ -421,27 +536,29 @@ internal sealed class CollectionService
             return defaults.ToList();
         }
 
-        var normalizedCell = Normalize(row.Geography);
-        var found = new List<GeoTarget>();
-        foreach (var name in KnownGeoNames)
-        {
-            if (!available.TryGetValue(name, out var target))
-            {
-                continue;
-            }
+        var found = ParseGeoNames(row.Geography)
+            .Where(available.ContainsKey)
+            .Select(name => available[name])
+            .DistinctBy(target => target.CachePart)
+            .ToList();
 
-            if (normalizedCell.Contains(Normalize(name), StringComparison.OrdinalIgnoreCase))
-            {
-                found.Add(target);
-            }
-        }
-
-        return found.Count > 0 ? found.DistinctBy(target => target.CachePart).ToList() : defaults.ToList();
+        return found.Count > 0 ? found : defaults.ToList();
     }
 
-    private static string Normalize(string value)
+    private static IEnumerable<string> ParseGeoNames(string value)
     {
-        var normalized = value.ToLowerInvariant().Replace('ё', 'е');
+        return Regex.Split(value ?? string.Empty, @"[/;,|\r\n]+")
+            .Select(NormalizeDisplayGeo)
+            .Where(name => !string.IsNullOrWhiteSpace(name));
+    }
+
+    private static string NormalizeDisplayGeo(string value) =>
+        Regex.Replace(value?.Trim() ?? string.Empty, @"\s+", " ");
+
+    private static string NormalizeHeader(string value)
+    {
+        var normalized = (value ?? string.Empty).ToLowerInvariant().Replace('ё', 'е');
+        normalized = Regex.Replace(normalized, @"[\r\n\t]+", " ");
         normalized = Regex.Replace(normalized, @"[^\p{L}\p{N}]+", " ");
         return Regex.Replace(normalized, @"\s+", " ").Trim();
     }
@@ -462,6 +579,7 @@ internal sealed class CollectionService
 
     private static void WriteResultSheets(
         XLWorkbook workbook,
+        IReadOnlyCollection<QueryRow> rows,
         IReadOnlyCollection<FrequencyResult> frequencyResults,
         IReadOnlyCollection<ExpansionResult> expansionResults,
         IReadOnlyCollection<CollectionError> errors)
@@ -469,90 +587,239 @@ internal sealed class CollectionService
         DeleteSheetIfExists(workbook, "Wordstat результаты");
         DeleteSheetIfExists(workbook, "Wordstat расширение");
         DeleteSheetIfExists(workbook, "Wordstat ошибки");
-        DeleteSheetIfExists(workbook, "Wordstat сводка");
+        DeleteSheetIfExists(workbook, "SEO страницы");
 
-        var resultsSheet = workbook.AddWorksheet("Wordstat результаты");
-        var resultHeaders = new[] { "Строка", "Запрос", "GEO", "Режим", "Фраза API", "Частотность", "Кластер", "URL", "Дата сбора" };
-        WriteHeaders(resultsSheet, resultHeaders);
-        var row = 2;
-        foreach (var item in frequencyResults.OrderBy(item => item.SourceRow).ThenBy(item => item.Geo).ThenBy(item => item.Mode))
+        WriteFrequencySheet(workbook, frequencyResults);
+        WriteExpansionSheet(workbook, expansionResults);
+        WriteErrorsSheet(workbook, errors);
+        WritePagesSheet(workbook, rows, frequencyResults);
+    }
+
+    private static void WriteFrequencySheet(XLWorkbook workbook, IReadOnlyCollection<FrequencyResult> results)
+    {
+        var sheet = workbook.AddWorksheet("Wordstat результаты");
+        var headers = new[]
         {
-            resultsSheet.Cell(row, 1).Value = item.SourceRow;
-            resultsSheet.Cell(row, 2).Value = item.Query;
-            resultsSheet.Cell(row, 3).Value = item.Geo;
-            resultsSheet.Cell(row, 4).Value = item.Mode;
-            resultsSheet.Cell(row, 5).Value = item.ApiPhrase;
-            resultsSheet.Cell(row, 6).Value = item.Count;
-            resultsSheet.Cell(row, 7).Value = item.Cluster;
-            resultsSheet.Cell(row, 8).Value = item.Url;
-            resultsSheet.Cell(row, 9).Value = item.CollectedAt;
+            "Строка", "Запрос", "GEO", "Режим", "Фраза API", "Частотность",
+            "Кластер", "URL", "Роль", "Приоритет", "Статус", "Дата сбора"
+        };
+        WriteHeaders(sheet, headers);
+
+        var row = 2;
+        foreach (var item in results.OrderBy(item => item.SourceRow).ThenBy(item => item.Geo).ThenBy(item => ModeOrder(item.Mode)))
+        {
+            sheet.Cell(row, 1).Value = item.SourceRow;
+            sheet.Cell(row, 2).Value = item.Query;
+            sheet.Cell(row, 3).Value = item.Geo;
+            sheet.Cell(row, 4).Value = item.Mode;
+            sheet.Cell(row, 5).Value = item.ApiPhrase;
+            sheet.Cell(row, 6).Value = item.Count;
+            sheet.Cell(row, 7).Value = item.Cluster;
+            sheet.Cell(row, 8).Value = item.Url;
+            sheet.Cell(row, 9).Value = item.Role;
+            sheet.Cell(row, 10).Value = item.Priority;
+            sheet.Cell(row, 11).Value = item.Status;
+            sheet.Cell(row, 12).Value = item.CollectedAt;
             row++;
         }
-        FormatSheet(resultsSheet);
 
-        var expansionSheet = workbook.AddWorksheet("Wordstat расширение");
-        var expansionHeaders = new[] { "Строка", "Исходный запрос", "GEO", "Тип", "Найденная фраза", "Частотность", "Кластер", "URL" };
-        WriteHeaders(expansionSheet, expansionHeaders);
-        row = 2;
-        foreach (var item in expansionResults
-                     .GroupBy(item => new { item.SourceQuery, item.Geo, item.Type, Phrase = item.Phrase.ToLowerInvariant() })
+        FinalizeResultSheet(sheet, wrapColumns: [2, 5, 7, 8, 11]);
+        sheet.Column(6).Style.NumberFormat.Format = "#,##0";
+        sheet.Column(12).Style.DateFormat.Format = "dd.MM.yyyy HH:mm";
+    }
+
+    private static void WriteExpansionSheet(XLWorkbook workbook, IReadOnlyCollection<ExpansionResult> results)
+    {
+        var sheet = workbook.AddWorksheet("Wordstat расширение");
+        var headers = new[] { "Строка", "Исходный запрос", "GEO", "Тип", "Найденная фраза", "Частотность", "Кластер", "URL" };
+        WriteHeaders(sheet, headers);
+
+        var row = 2;
+        foreach (var item in results
+                     .GroupBy(item => new { item.SourceQuery, item.Geo, item.Type, item.Phrase }, StringComparerAdapter.Instance)
                      .Select(group => group.OrderByDescending(item => item.Count).First())
                      .OrderByDescending(item => item.Count))
         {
-            expansionSheet.Cell(row, 1).Value = item.SourceRow;
-            expansionSheet.Cell(row, 2).Value = item.SourceQuery;
-            expansionSheet.Cell(row, 3).Value = item.Geo;
-            expansionSheet.Cell(row, 4).Value = item.Type;
-            expansionSheet.Cell(row, 5).Value = item.Phrase;
-            expansionSheet.Cell(row, 6).Value = item.Count;
-            expansionSheet.Cell(row, 7).Value = item.Cluster;
-            expansionSheet.Cell(row, 8).Value = item.Url;
+            sheet.Cell(row, 1).Value = item.SourceRow;
+            sheet.Cell(row, 2).Value = item.SourceQuery;
+            sheet.Cell(row, 3).Value = item.Geo;
+            sheet.Cell(row, 4).Value = item.Type;
+            sheet.Cell(row, 5).Value = item.Phrase;
+            sheet.Cell(row, 6).Value = item.Count;
+            sheet.Cell(row, 7).Value = item.Cluster;
+            sheet.Cell(row, 8).Value = item.Url;
             row++;
         }
-        FormatSheet(expansionSheet);
 
-        var errorSheet = workbook.AddWorksheet("Wordstat ошибки");
-        var errorHeaders = new[] { "Строка", "Запрос", "GEO", "Режим", "Ошибка", "Дата" };
-        WriteHeaders(errorSheet, errorHeaders);
-        row = 2;
-        foreach (var item in errors)
-        {
-            errorSheet.Cell(row, 1).Value = item.SourceRow;
-            errorSheet.Cell(row, 2).Value = item.Query;
-            errorSheet.Cell(row, 3).Value = item.Geo;
-            errorSheet.Cell(row, 4).Value = item.Mode;
-            errorSheet.Cell(row, 5).Value = item.Message;
-            errorSheet.Cell(row, 6).Value = item.OccurredAt;
-            row++;
-        }
-        FormatSheet(errorSheet);
-
-        var summarySheet = workbook.AddWorksheet("Wordstat сводка");
-        var summaryHeaders = new[] { "Группа / URL", "Запросов", "Broad сумма", "Exact сумма", "Максимум broad", "Максимум exact" };
-        WriteHeaders(summarySheet, summaryHeaders);
-        row = 2;
-        foreach (var group in frequencyResults.GroupBy(item =>
-                     !string.IsNullOrWhiteSpace(item.Url) ? item.Url :
-                     !string.IsNullOrWhiteSpace(item.Cluster) ? item.Cluster : "Без группы"))
-        {
-            var broad = group.Where(item => item.Mode == "Broad").ToList();
-            var exact = group.Where(item => item.Mode == "Exact").ToList();
-            summarySheet.Cell(row, 1).Value = group.Key;
-            summarySheet.Cell(row, 2).Value = group.Select(item => item.Query).Distinct(StringComparer.OrdinalIgnoreCase).Count();
-            summarySheet.Cell(row, 3).Value = broad.Sum(item => item.Count);
-            summarySheet.Cell(row, 4).Value = exact.Sum(item => item.Count);
-            summarySheet.Cell(row, 5).Value = broad.Count == 0 ? 0 : broad.Max(item => item.Count);
-            summarySheet.Cell(row, 6).Value = exact.Count == 0 ? 0 : exact.Max(item => item.Count);
-            row++;
-        }
-        FormatSheet(summarySheet);
+        FinalizeResultSheet(sheet, wrapColumns: [2, 5, 7, 8]);
+        sheet.Column(6).Style.NumberFormat.Format = "#,##0";
     }
 
-    private static void DeleteSheetIfExists(XLWorkbook workbook, string name)
+    private static void WriteErrorsSheet(XLWorkbook workbook, IReadOnlyCollection<CollectionError> errors)
     {
-        var existing = workbook.Worksheets.FirstOrDefault(sheet => sheet.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        existing?.Delete();
+        var sheet = workbook.AddWorksheet("Wordstat ошибки");
+        var headers = new[] { "Строка", "Запрос", "GEO", "Режим", "Ошибка", "Дата" };
+        WriteHeaders(sheet, headers);
+
+        var row = 2;
+        foreach (var item in errors.OrderBy(item => item.SourceRow))
+        {
+            sheet.Cell(row, 1).Value = item.SourceRow;
+            sheet.Cell(row, 2).Value = item.Query;
+            sheet.Cell(row, 3).Value = item.Geo;
+            sheet.Cell(row, 4).Value = item.Mode;
+            sheet.Cell(row, 5).Value = item.Message;
+            sheet.Cell(row, 6).Value = item.OccurredAt;
+            row++;
+        }
+
+        FinalizeResultSheet(sheet, wrapColumns: [2, 5]);
+        sheet.Column(6).Style.DateFormat.Format = "dd.MM.yyyy HH:mm";
     }
+
+    private static void WritePagesSheet(
+        XLWorkbook workbook,
+        IReadOnlyCollection<QueryRow> rows,
+        IReadOnlyCollection<FrequencyResult> results)
+    {
+        var sheet = workbook.AddWorksheet("SEO страницы");
+        var headers = new[]
+        {
+            "Кластер / страница", "Целевой URL", "Статус", "Приоритет", "GEO",
+            "Основной запрос", "Broad", "Phrase", "Exact", "Дополнительные запросы",
+            "Количество запросов", "Рекомендованное действие", "Примечание"
+        };
+        WriteHeaders(sheet, headers);
+
+        var groups = rows
+            .GroupBy(BuildPageGroupKey)
+            .OrderBy(group => PriorityRank(group.Select(row => row.Priority).FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? string.Empty))
+            .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var rowNumber = 2;
+        foreach (var group in groups)
+        {
+            var groupRows = group.OrderBy(row => row.RowNumber).ToList();
+            var cluster = groupRows.Select(row => row.Cluster).FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))
+                          ?? groupRows[0].Query;
+            var url = groupRows.Select(row => row.Url).FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? string.Empty;
+            var status = JoinDistinct(groupRows.Select(row => row.Status));
+            var priority = groupRows.Select(row => row.Priority)
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .OrderBy(PriorityRank)
+                .FirstOrDefault() ?? string.Empty;
+            var geo = JoinDistinct(groupRows.Select(row => row.Geography));
+
+            var primaryCandidates = groupRows.Where(row => row.Role.Contains("основ", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (primaryCandidates.Count == 0)
+            {
+                primaryCandidates = groupRows;
+            }
+
+            var primary = primaryCandidates
+                .OrderByDescending(row => GetModeCount(results, row.RowNumber, "Exact"))
+                .ThenByDescending(row => GetModeCount(results, row.RowNumber, "Phrase"))
+                .ThenByDescending(row => GetModeCount(results, row.RowNumber, "Broad"))
+                .ThenBy(row => row.RowNumber)
+                .First();
+
+            var broad = GetModeCount(results, primary.RowNumber, "Broad");
+            var phrase = GetModeCount(results, primary.RowNumber, "Phrase");
+            var exact = GetModeCount(results, primary.RowNumber, "Exact");
+            var secondary = string.Join(Environment.NewLine, groupRows
+                .Where(row => row.RowNumber != primary.RowNumber)
+                .Select(row => row.Query)
+                .Distinct(StringComparer.OrdinalIgnoreCase));
+
+            var action = BuildRecommendedAction(url, status);
+            var note = groupRows.Count > 1
+                ? "Одна страница на весь кластер. Не создавайте отдельную страницу под каждую фразу."
+                : string.IsNullOrWhiteSpace(url)
+                    ? "Назначьте целевой URL и проверьте интент."
+                    : "Проверьте соответствие интента содержанию страницы.";
+
+            sheet.Cell(rowNumber, 1).Value = cluster;
+            sheet.Cell(rowNumber, 2).Value = url;
+            sheet.Cell(rowNumber, 3).Value = status;
+            sheet.Cell(rowNumber, 4).Value = priority;
+            sheet.Cell(rowNumber, 5).Value = geo;
+            sheet.Cell(rowNumber, 6).Value = primary.Query;
+            sheet.Cell(rowNumber, 7).Value = broad;
+            sheet.Cell(rowNumber, 8).Value = phrase;
+            sheet.Cell(rowNumber, 9).Value = exact;
+            sheet.Cell(rowNumber, 10).Value = secondary;
+            sheet.Cell(rowNumber, 11).Value = groupRows.Count;
+            sheet.Cell(rowNumber, 12).Value = action;
+            sheet.Cell(rowNumber, 13).Value = note;
+            rowNumber++;
+        }
+
+        FinalizeResultSheet(sheet, wrapColumns: [1, 2, 3, 5, 6, 10, 12, 13]);
+        sheet.Columns(7, 9).Style.NumberFormat.Format = "#,##0";
+        sheet.Column(10).Width = 45;
+        sheet.Column(13).Width = 45;
+    }
+
+    private static string BuildPageGroupKey(QueryRow row)
+    {
+        if (!string.IsNullOrWhiteSpace(row.Url))
+        {
+            return $"URL::{row.Url.Trim().ToLowerInvariant()}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(row.Cluster))
+        {
+            return $"CLUSTER::{NormalizeHeader(row.Cluster)}";
+        }
+
+        return $"UNCLUSTERED::{NormalizeHeader(row.Query)}";
+    }
+
+    private static long GetModeCount(IEnumerable<FrequencyResult> results, int sourceRow, string mode) =>
+        results.Where(item => item.SourceRow == sourceRow && item.Mode.Equals(mode, StringComparison.OrdinalIgnoreCase))
+            .Select(item => item.Count)
+            .DefaultIfEmpty(0)
+            .Max();
+
+    private static string BuildRecommendedAction(string url, string status)
+    {
+        if (status.Contains("оптим", StringComparison.OrdinalIgnoreCase) || url is "/" or "https://kalyakina-advokat.ru/")
+        {
+            return "Оптимизировать существующую страницу";
+        }
+
+        if (status.Contains("созд", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Создать одну страницу на весь кластер";
+        }
+
+        if (!string.IsNullOrWhiteSpace(url))
+        {
+            return "Закрепить весь кластер за указанным URL";
+        }
+
+        return "Назначить один целевой URL кластеру";
+    }
+
+    private static int ModeOrder(string mode) => mode switch
+    {
+        "Broad" => 1,
+        "Phrase" => 2,
+        "Exact" => 3,
+        _ => 9
+    };
+
+    private static int PriorityRank(string priority) => priority.Trim().ToUpperInvariant() switch
+    {
+        "P1" => 1,
+        "P2" => 2,
+        "P3" => 3,
+        _ => 9
+    };
+
+    private static string JoinDistinct(IEnumerable<string> values) =>
+        string.Join(" / ", values.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase));
 
     private static void WriteHeaders(IXLWorksheet sheet, IReadOnlyList<string> headers)
     {
@@ -561,23 +828,84 @@ internal sealed class CollectionService
             sheet.Cell(1, column).Value = headers[column - 1];
             StyleHeader(sheet.Cell(1, column));
         }
-        sheet.SheetView.FreezeRows(1);
     }
 
     private static void StyleHeader(IXLCell cell)
     {
-        cell.Style.Font.Bold = true;
+        cell.Style.Fill.BackgroundColor = XLColor.FromHtml("#125B6D");
         cell.Style.Font.FontColor = XLColor.White;
-        cell.Style.Fill.BackgroundColor = XLColor.FromHtml("#173E35");
+        cell.Style.Font.Bold = true;
         cell.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
         cell.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+        cell.Style.Alignment.WrapText = true;
+        cell.Style.Border.BottomBorder = XLBorderStyleValues.Thin;
+        cell.Style.Border.BottomBorderColor = XLColor.FromHtml("#0B4655");
     }
 
-    private static void FormatSheet(IXLWorksheet sheet)
+    private static void StyleSourceSheet(IXLWorksheet sheet, int headerRow, int lastColumn)
     {
-        sheet.ColumnsUsed().AdjustToContents(1, 60);
-        sheet.RowsUsed().Style.Alignment.Vertical = XLAlignmentVerticalValues.Top;
-        sheet.RangeUsed()?.SetAutoFilter();
+        var lastRow = sheet.LastRowUsed()?.RowNumber() ?? headerRow;
+        var headerRange = sheet.Range(headerRow, 1, headerRow, lastColumn);
+        headerRange.Style.Fill.BackgroundColor = XLColor.FromHtml("#125B6D");
+        headerRange.Style.Font.FontColor = XLColor.White;
+        headerRange.Style.Font.Bold = true;
+        headerRange.Style.Alignment.WrapText = true;
+        headerRange.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+        headerRange.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+        sheet.Row(headerRow).Height = 34;
+        sheet.SheetView.FreezeRows(headerRow);
+
+        if (lastRow > headerRow)
+        {
+            var dataRange = sheet.Range(headerRow + 1, 1, lastRow, lastColumn);
+            dataRange.Style.Alignment.Vertical = XLAlignmentVerticalValues.Top;
+        }
+
+        for (var column = 1; column <= lastColumn; column++)
+        {
+            var header = sheet.Cell(headerRow, column).GetString();
+            if (header.StartsWith("Wordstat", StringComparison.OrdinalIgnoreCase))
+            {
+                sheet.Column(column).Width = 16;
+                sheet.Column(column).Style.NumberFormat.Format = "#,##0";
+            }
+            else if (header.Contains("Запрос Wordstat", StringComparison.OrdinalIgnoreCase))
+            {
+                sheet.Column(column).Width = 35;
+            }
+        }
+    }
+
+    private static void FinalizeResultSheet(IXLWorksheet sheet, IReadOnlyCollection<int> wrapColumns)
+    {
+        var used = sheet.RangeUsed();
+        if (used is null)
+        {
+            return;
+        }
+
+        used.Style.Alignment.Vertical = XLAlignmentVerticalValues.Top;
+        foreach (var column in wrapColumns)
+        {
+            sheet.Column(column).Style.Alignment.WrapText = true;
+        }
+
+        sheet.SheetView.FreezeRows(1);
+        used.SetAutoFilter();
+        sheet.ColumnsUsed().AdjustToContents(1, 80);
+        foreach (var column in sheet.ColumnsUsed())
+        {
+            if (column.Width > 45)
+            {
+                column.Width = 45;
+            }
+        }
+    }
+
+    private static void DeleteSheetIfExists(XLWorkbook workbook, string name)
+    {
+        var existing = workbook.Worksheets.FirstOrDefault(sheet => sheet.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        existing?.Delete();
     }
 
     private static void ReportProgress(
@@ -596,5 +924,17 @@ internal sealed class CollectionService
         });
     }
 
-    private sealed record RowPlan(QueryRow Row, List<GeoTarget> Targets);
+    private sealed record SourceSheetInfo(IXLWorksheet Sheet, int HeaderRow, Dictionary<string, int> Headers);
+    private sealed record RowPlan(QueryRow Row, IReadOnlyList<GeoTarget> Targets);
+    private sealed record ModeDefinition(string Name, Func<string, string> Builder);
+
+    private sealed class StringComparerAdapter : IEqualityComparer<object>
+    {
+        public static readonly StringComparerAdapter Instance = new();
+
+        public new bool Equals(object? x, object? y) =>
+            string.Equals(x?.ToString(), y?.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode(object obj) => StringComparer.OrdinalIgnoreCase.GetHashCode(obj.ToString() ?? string.Empty);
+    }
 }

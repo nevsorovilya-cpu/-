@@ -1,0 +1,1 @@
+Validate local settings auto-fill and flexible Excel import.
