@@ -80,12 +80,21 @@ internal sealed class WordstatApiClient : IDisposable
         return response;
     }
 
+    public static string BuildBroadPhrase(string phrase) => NormalizePhrase(phrase);
+
+    public static string BuildPhrasePhrase(string phrase)
+    {
+        var normalized = NormalizePhrase(phrase);
+        return string.IsNullOrWhiteSpace(normalized) ? phrase : $"\"{normalized}\"";
+    }
+
     public static string BuildExactPhrase(string phrase)
     {
         var stopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "в", "во", "на", "по", "с", "со", "из", "за", "для", "к", "ко", "у",
-            "о", "об", "обо", "от", "до", "под", "при", "без", "через", "и", "или"
+            "о", "об", "обо", "от", "до", "под", "при", "без", "через", "и", "или",
+            "а", "но", "же", "ли", "бы", "не"
         };
 
         var words = Regex.Matches(phrase, @"[\p{L}\p{N}]+")
@@ -99,7 +108,7 @@ internal sealed class WordstatApiClient : IDisposable
         }
 
         var prepared = words.Select(word => stopWords.Contains(word) ? $"+{word}" : $"!{word}");
-        return $"\"{string.Join(' ', prepared)}\"";
+        return $"\"[{string.Join(' ', prepared)}]\"";
     }
 
     public static Dictionary<string, RegionNode> FlattenRegions(IReadOnlyList<RegionNode> roots)
@@ -234,6 +243,12 @@ internal sealed class WordstatApiClient : IDisposable
         {
             AddRegionRecursive(child, result);
         }
+    }
+
+    private static string NormalizePhrase(string phrase)
+    {
+        var value = Regex.Replace(phrase.Trim(), @"\s+", " ");
+        return value.Trim('"', '[', ']');
     }
 
     private static string NormalizeRegionName(string value)
