@@ -12,6 +12,8 @@ internal static class Program
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             MessageBox.Show(args.ExceptionObject?.ToString() ?? "Неизвестная ошибка", "Критическая ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
 
-        Application.Run(new MainForm());
+        var form = new MainForm();
+        StartupSettings.Apply(form);
+        Application.Run(form);
     }
 }
